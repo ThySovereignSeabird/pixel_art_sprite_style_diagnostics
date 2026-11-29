@@ -1,0 +1,14 @@
+# core pipeline functionality
+numpy
+helmlab
+pillow
+
+POT
+networkx
+scikit-learn
+
+# vis
+matplotlib
+
+# app interface
+pyqt6
