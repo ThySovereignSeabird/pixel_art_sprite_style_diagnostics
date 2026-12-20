@@ -16,7 +16,7 @@ class SpriteBatch:
     srgb: np.ndarray  # (batch, 16, 16, 3), int [0, 255]
     opaque_mask: np.ndarray  # (batch, 16, 16), bool
 
-    def __init__(self, images: np.ndarray | Sequence[np.ndarray], alpha_threshold: int = 255):
+    def __init__(self, images: np.ndarray | Sequence[np.ndarray], alpha_threshold: int = 128):
         """Construct a SpriteBatch from a single image, a 4D batch array, or a list of images."""
         if isinstance(images, np.ndarray):
             if images.ndim == 3:

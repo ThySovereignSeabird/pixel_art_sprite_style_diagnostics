@@ -22,19 +22,18 @@ indicates to what extent admitting diagonal contact changes connectivity between
 
 -----
 
-This filtration captures connected low-contrast variation, not directional coherence.
-Suppose we can use a component's standard deviation (in color space) to distinguish a gradient like
+Lightness progression helps distinguish a gradient like
 
 0.20 → 0.25 → 0.30 → 0.35 → 0.40 (gradation)
 
 from a gradient like
 
-0.20 → 0.25 → 0.20 → 0.25 → 0.20 (dithering or noise)?
+0.20 → 0.25 → 0.20 → 0.25 → 0.20 (dithering or noise)
 
 ================================
 """
 from dataclasses import dataclass
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import numpy as np
 from helmlab import Helmlab
 
@@ -43,11 +42,11 @@ from sprite_style_diagnostics.pipeline import a0_input as a0
 hl = Helmlab()
 EdgeWeightFunc = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
-l_contrast_function: EdgeWeightFunc = (  # signed l
-    lambda src, dst: (dst[:, 0] - src[:, 0]).astype(np.float32)
+l_contrast_function: EdgeWeightFunc = (  # unsigned l
+    lambda src, dst: np.abs(dst[..., 0] - src[..., 0]).astype(np.float32)
 )
 ab_contrast_function: EdgeWeightFunc = (  # unsigned ab-chromaticity
-    lambda src, dst: np.hypot(dst[:, 1] - src[:, 1], dst[:, 2] - src[:, 2]).astype(np.float32)
+    lambda src, dst: np.hypot(dst[..., 1] - src[..., 1], dst[..., 2] - src[..., 2]).astype(np.float32)
 )
 coupled_contrast_function: EdgeWeightFunc = (  # unsigned distance
     lambda src, dst: hl.metric.distance(src, dst).astype(np.float32)
@@ -58,10 +57,18 @@ OFFSET_CORNERS = [(1, 1), (1, -1)]
 
 @dataclass(slots=True)
 class ChannelBottlenecks:
-    """4- and 8-neighbor bottleneck matrices for one contrast channel."""
+    """4- and 8-connectivity bottleneck matrices for one contrast channel."""
     b4: np.ndarray  # (N, N) float32
     b8: np.ndarray  # (N, N) float32
     diagonal_gain: np.ndarray  # (N, N) float32
+
+@dataclass(slots=True)
+class LightnessProgression:
+    """Path variation and unavoidable reversal under each adjacency rule."""
+    v4: np.ndarray  # minimum sum of absolute lightness shifts (N, N)
+    v8: np.ndarray
+    r4: np.ndarray  # minimum reversal cost (N, N)
+    r8: np.ndarray
 
 @dataclass(slots=True)
 class SpriteFiltration:
@@ -69,7 +76,10 @@ class SpriteFiltration:
     fg_coords: np.ndarray  # (N, 2) int array of (row, col) foreground coords
     fg_labgen: np.ndarray  # (N, 3) float array of foreground labgen colors
     fg_labmetric: np.ndarray  # (N, 3) float array of foreground labmetric colors
-    channels: list[ChannelBottlenecks]  # e.g. "signed_l", "ab_chroma", "coupled"
+
+    channels: dict[str, ChannelBottlenecks]  # "lightness", "chromatic", "coupled"
+    lightness_difference: np.ndarray  # (N, N): L[p] - L[q]
+    progression: LightnessProgression
 
 
 def threshold_filtration(sprites: a0.SpriteBatch) -> list[SpriteFiltration]:
@@ -85,12 +95,11 @@ def threshold_filtration(sprites: a0.SpriteBatch) -> list[SpriteFiltration]:
 def _compute_single_filtration(
         labgen: np.ndarray,
         labmetric: np.ndarray,
-        mask: np.ndarray,
-        l_func: EdgeWeightFunc = l_contrast_function,
-        ab_func: EdgeWeightFunc = ab_contrast_function,
-        coupled_func: EdgeWeightFunc = coupled_contrast_function
+        mask: np.ndarray
         ) -> SpriteFiltration:
-    """Compute 4- and 8-connected bottleneck matrices across all configured channels."""
+    """
+    Compute 4- and 8-connected bottleneck matrices across three channels and lightness progression.
+    """
     fg_coords = np.argwhere(mask)
     fg_labgen = labgen[mask]
     fg_labmetric = labmetric[mask]
@@ -99,38 +108,65 @@ def _compute_single_filtration(
     node_ids = np.full(mask.shape, -1, dtype=np.int32)
     node_ids[mask] = np.arange(n_nodes, dtype=np.int32)
 
-    channels = []
-    for func, space in ((l_func, True), (ab_func, True), (coupled_func, False)):
-        lab = labgen if space else labmetric
+    lightness = fg_labgen[:, 0].astype(np.float64)
+    lightness_difference = (lightness[:, None] - lightness[None, :])
 
+    channels = {}
+    progression = None
+
+    configured_channels = (
+        ("lightness", l_contrast_function, labgen),
+        ("chromatic", ab_contrast_function, labgen),
+        ("coupled", coupled_contrast_function, labmetric),
+    )
+    for name, func, lab in configured_channels:
         # get side edges and corner edges
-        u4, v4, w4 = _build_grid_edges(lab, mask, node_ids, OFFSET_SIDES, func)
-        ux, vx, wx = _build_grid_edges(lab, mask, node_ids, OFFSET_CORNERS, func)
-        u8, v8, w8 = u4 + ux, v4 + vx, w4 + wx
+        u4, v4, w4 = _build_grid_edges(
+            lab, mask, node_ids, OFFSET_SIDES, func
+        )
+        ux, vx, wx = _build_grid_edges(
+            lab, mask, node_ids, OFFSET_CORNERS, func
+        )
 
+        u8, v8, w8 = _finalize_edges(u4 + ux, v4 + vx, w4 + wx)
         u4, v4, w4 = _finalize_edges(u4, v4, w4)
-        u8, v8, w8 = _finalize_edges(u8, v8, w8)
+
+        for weights in (w4, w8):
+            if not np.isfinite(weights).all():
+                raise ValueError(f"{name}: non-finite edge weights.")
+            if np.any(weights < 0):
+                raise ValueError(f"{name}: bottleneck edge weights must be nonnegative.")
 
         # bottleneck matrices
         b4 = _bottleneck_matrix(u4, v4, w4, n_nodes)
         b8 = _bottleneck_matrix(u8, v8, w8, n_nodes)
 
-        channels.append(ChannelBottlenecks(
+        channels[name] = ChannelBottlenecks(
             b4=b4, b8=b8, diagonal_gain=_compute_diagonal_gain(b4, b8)
-        ))
+        )
+
+        # cache for lightness progression
+        if name == "lightness":
+            progression = _lightness_progression(
+                u4, v4, w4, u8, v8, w8, lightness
+            )
+
+    assert progression is not None
 
     return SpriteFiltration(
         fg_coords=fg_coords,
         fg_labgen=fg_labgen,
         fg_labmetric=fg_labmetric,
         channels=channels,
+        lightness_difference=lightness_difference,
+        progression=progression
     )
 
 def _build_grid_edges(
     lab: np.ndarray,
     mask: np.ndarray,
     node_ids: np.ndarray,
-    offsets: tuple[tuple[int, int], ...],
+    offsets: Sequence[tuple[int, int]],
     weight_func: EdgeWeightFunc,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     """Build undirected weighted edges between foreground pixels along offsets."""
@@ -209,8 +245,85 @@ def _bottleneck_matrix(u: np.ndarray, v: np.ndarray, w: np.ndarray, n_nodes: int
     return bottleneck
 
 def _compute_diagonal_gain(b4: np.ndarray, b8: np.ndarray) -> np.ndarray:
-    """Difference b4 - b8; 0.0 if a pair is disconnected under both topologies."""
+    """Difference b4 - b8, 0.0 if a pair is disconnected under both topologies."""
     gain = np.zeros_like(b4, dtype=np.float32)
     both_inf = np.isinf(b4) & np.isinf(b8)
     np.subtract(b4, b8, out=gain, where=~both_inf)
     return gain
+
+def _lightness_progression(
+    u4: np.ndarray,
+    v4: np.ndarray,
+    w4: np.ndarray,
+    u8: np.ndarray,
+    v8: np.ndarray,
+    w8: np.ndarray,
+    lightness: np.ndarray,
+) -> LightnessProgression:
+    """
+    R(p,q) = [V(p,q) - |L[p] - L[q]|] / 2.
+
+    Edge weights are absolute differences of the same endpoint lightness coordinate.
+    """
+    lightness = np.asarray(lightness, dtype=np.float64)
+    n_nodes = len(lightness)
+
+    for u, v, w in ((u4, v4, w4), (u8, v8, w8)):
+        expected = np.abs(lightness[u] - lightness[v])
+        if not np.allclose(w, expected, atol=1e-7, rtol=1e-6):
+            raise ValueError(
+                "Progression requires lightness edge weights "
+                "equal to |L[u] - L[v]|."
+            )
+
+    variation4 = _minimum_path_variation(u4, v4, w4, n_nodes)
+    variation8 = _minimum_path_variation(u8, v8, w8, n_nodes)
+
+    endpoint_magnitude = np.abs(lightness[:, None] - lightness[None, :])
+
+    def reversal(variation):
+        result = (variation - endpoint_magnitude) / 2.0
+
+        finite = np.isfinite(result)
+        if np.any(result[finite] < -1e-6):
+            raise RuntimeError("Negative reversal beyond numerical roundoff.")
+
+        result[finite] = np.maximum(result[finite], 0.0)
+        return result
+
+    return LightnessProgression(
+        v4=variation4,
+        v8=variation8,
+        r4=reversal(variation4),
+        r8=reversal(variation8),
+    )
+
+def _minimum_path_variation(
+    u: np.ndarray,
+    v: np.ndarray,
+    w: np.ndarray,
+    n_nodes: int,
+) -> np.ndarray:
+    """
+    All-pairs shortest paths with nonnegative additive edge costs.
+
+    Unlike bottlenecks, path cost is SUM of edge weights.
+    Disconnected pairs remain +inf.
+    Zero-cost edges are retained.
+    """
+    distances = np.full(
+        (n_nodes, n_nodes), np.inf, dtype=np.float64
+    )
+    np.fill_diagonal(distances, 0.0)
+
+    # Retain the smallest cost if duplicate edges exist.
+    np.minimum.at(distances, (u, v), w)
+    np.minimum.at(distances, (v, u), w)
+
+    for k in range(n_nodes):
+        through_k = (
+            distances[:, k, None] + distances[None, k, :]
+        )
+        np.minimum(distances, through_k, out=distances)
+
+    return distances
