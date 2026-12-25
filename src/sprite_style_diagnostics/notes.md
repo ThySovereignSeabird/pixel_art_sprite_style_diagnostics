@@ -1,5 +1,3 @@
-"""
-
 Corpus = a collection with shared provenance, like a texture pack.
 - A pack is a good corpus label, but not proof that every asset expresses the same style.
 Reference set = the particular examples supplied to judge a query.
@@ -53,7 +51,3 @@ Pack membership is a useful weak label --> Run crossed-content attribution
 
 
 ------
-
-
-
-"""
